@@ -6,6 +6,67 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: unzip -o ESPClient-android.zip
+      - name: Devices
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download devices -p Devices.zip --clobber
+          unzip -oq Devices.zip -d /tmp/dz
+          cat > /tmp/prep.py <<'PY'
+          import base64, json, pathlib, shutil
+          src = pathlib.Path('/tmp/dz')
+          if (src / 'Devices').is_dir():
+              src = src / 'Devices'
+          assets = pathlib.Path('app/src/main/assets')
+          out = assets / 'Devices'
+          shutil.rmtree(out, ignore_errors=True)
+          out.mkdir(parents=True)
+          items = []
+          for f in sorted(src.rglob('*')):
+              rel = f.relative_to(src)
+              image = f.stem.lower() == 'image'
+              if not f.is_file() or not (image or f.suffix.lower() == '.bin'):
+                  continue
+              item = {'p': 'Devices/' + rel.as_posix()}
+              if image:
+                  item['d'] = base64.b64encode(f.read_bytes()).decode()
+              else:
+                  (out / rel).parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy(f, out / rel)
+              items.append(item)
+          assert items, 'no images or .bin files in Devices.zip'
+          (out / 'devices.js').write_text('window.ESP_DEVICES=' + json.dumps(items) + ';')
+          print(len(items), 'files')
+
+          def patch(path, old, new):
+              text = path.read_text(encoding='utf-8')
+              assert old in text, old
+              path.write_text(text.replace(old, new, 1), encoding='utf-8')
+          page = assets / 'index.html'
+          patch(page, "const bytes=Uint8Array.from(atob(d),", "if(!d)return[p,{name:p.split('/').pop(),path:p}];\n   const bytes=Uint8Array.from(atob(d),")
+          patch(page, "function useFirmware(deviceName,file){\n if(busy)return;", "async function useFirmware(deviceName,file){\n if(busy)return;\n if(file.path){try{file=await readAsset(file)}catch{go(0);return say('Не удалось прочитать файл.',true)}}")
+          java = pathlib.Path('app/src/main/java/com/espclient/app/MainActivity.java')
+          patch(java, "s.setAllowFileAccess(true);", "s.setAllowFileAccess(true);\n        s.setAllowFileAccessFromFileURLs(true);")
+          with open(assets / 'android.js', 'a', encoding='utf-8') as js:
+              js.write("""
+          window.readAsset=f=>new Promise((ok,no)=>{
+           const x=new XMLHttpRequest();
+           x.open('GET',f.path.split('/').map(encodeURIComponent).join('/'));
+           x.responseType='arraybuffer';
+           x.onload=()=>x.response?ok(new File([x.response],f.name)):no();
+           x.onerror=no;x.send();
+          });
+          (()=>{
+          const s=document.createElement('style');
+          s.textContent='*{-webkit-tap-highlight-color:transparent!important}nav{backdrop-filter:none!important}#lights b{animation:none!important;box-shadow:none!important}';
+          document.head.append(s);
+          Object.defineProperty(window,'devicePixelRatio',{get:()=>1});
+          const raf=window.requestAnimationFrame.bind(window);
+          window.requestAnimationFrame=f=>setTimeout(()=>raf(f),25);
+          })();
+          """)
+          PY
+          python3 /tmp/prep.py
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
